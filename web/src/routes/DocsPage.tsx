@@ -20,11 +20,11 @@ export function DocsPage() {
       <section className="rounded-[var(--radius-lg)] border border-subtle bg-surface p-6 shadow-[var(--shadow-sm)]">
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="brand">课程文档 · {DOCUMENTS.length} 份手册</Badge>
-          <Badge tone="neutral">学生指南 / 规范</Badge>
+          <Badge tone="neutral">学生 · 教师 · 课程规范</Badge>
         </div>
         <h1 className="mt-3 text-2xl font-bold tracking-tight text-primary sm:text-3xl">指南与规范</h1>
         <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-secondary">
-          汇聚平台使用指南、课程学习路径建议、拓展建模案例说明与实验评价规范。
+          第一次使用平台？从学生指南或教师指南开始。也可以查看推荐学习路线、建模案例和作业评分规则。
         </p>
       </section>
 

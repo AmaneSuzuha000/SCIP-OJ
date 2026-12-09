@@ -16,15 +16,12 @@ const OUT = resolve(ROOT, 'web/src/features/docs/documents.ts');
 // Same list the deploy uses, so the reader never shows something the build
 // would refuse to publish, and never hides something it does.
 //
-// Four documents were removed: the teacher guide, the exam-roster handbook and
-// the authoring guide all described the retired portal (its /teacher.html, its
-// tabs, its buttons), and the grading protocol still said "L1 only, L2 later"
-// long after container grading shipped. Publishing instructions for screens
-// that no longer exist is worse than publishing nothing.
+// Publish current student and teacher guides alongside the grading rules.
 const DOCUMENTS = [
   { id: 'student-guide', file: '学生指南.md', group: 'student' },
   { id: 'learning-path', file: '课程学习路径.md', group: 'student' },
   { id: 'extended-guide', file: '拓展学习指南.md', group: 'student' },
+  { id: 'teacher-guide', file: '教师指南.md', group: 'teacher' },
   { id: 'grading-rules', file: '课程实验与评价规范.md', group: 'case' },
 ];
 
@@ -40,7 +37,7 @@ function plain(text) {
 function describe(text) {
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    if (!line || line.startsWith('#') || line.startsWith('|') || line.startsWith('>')) continue;
+    if (!line || line.startsWith('#') || line.startsWith('|') || line.startsWith('>') || line === '---') continue;
     if (/^[-*]\s/.test(line) || /^\d+[.)]\s/.test(line)) continue;
     return plain(line);
   }

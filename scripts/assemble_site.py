@@ -10,11 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Only the documents that describe the site as it is. The teacher guide, the
-# exam-roster handbook and the authoring guide described the retired portal, and
-# the grading protocol contradicted the shipping grader.
+# Public guides also appear in the in-app document reader.
 PUBLIC_DOCS = (
-    '学生指南.md', '拓展学习指南.md', '课程实验与评价规范.md', '课程学习路径.md',
+    '学生指南.md', '拓展学习指南.md', '课程实验与评价规范.md', '课程学习路径.md', '教师指南.md',
 )
 
 
