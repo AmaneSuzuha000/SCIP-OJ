@@ -1,10 +1,15 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { EditorView } from '@codemirror/view';
+import type { CellResult } from '@/features/notebook/kernel-protocol';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   getAssignment: vi.fn(),
+  loadKernel: vi.fn(),
+  interruptKernel: vi.fn(),
+  runCell: vi.fn(),
   listAssignments: vi.fn(),
   listAssignmentSubmissions: vi.fn(),
   listMySubmissions: vi.fn(),
@@ -51,10 +56,20 @@ vi.mock('@/features/teacher/api', async (importOriginal) => {
   };
 });
 
+vi.mock('@/features/notebook/kernel', () => ({
+  loadKernel: mocks.loadKernel,
+  interruptKernel: mocks.interruptKernel,
+  runCell: mocks.runCell,
+  resetKernelNamespace: vi.fn().mockResolvedValue(undefined),
+  prewarmKernel: () => () => {},
+}));
+
 const { WorkbenchPage } = await import('./WorkbenchPage');
 const { CoursePage } = await import('./CoursePage');
 const { TeacherPage } = await import('./TeacherPage');
 const { LearnPage } = await import('./LearnPage');
+const { LessonPage } = await import('./LessonPage');
+const { lessons } = await import('@/features/notebook/lessons');
 const { SubmissionsPage } = await import('./SubmissionsPage');
 const { useSession } = await import('@/store/session');
 
@@ -132,6 +147,263 @@ describe('fresh audit route fixes', () => {
         reported_policy: 'exam_warn',
       }),
     });
+  });
+
+  it('WorkbenchPage invalidates an immediate verdict once and pulls a teacher regrade', async () => {
+    mocks.getAssignment.mockResolvedValue({ problem_id: 'P001', pass_score: 90 });
+    mocks.listAssignmentSubmissions.mockResolvedValue([]);
+    mocks.submitCode.mockResolvedValue({ submission_id: 'sub-new', grading_id: 'g-new', attempt_no: 1 });
+    const verdict = { id: 'g-new', submission_id: 'sub-new', status: 'done', score: 95, passed: true };
+    mocks.latestGrading.mockResolvedValue(verdict);
+    const client = new QueryClient();
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/workbench/a-exam']}>
+          <Routes><Route path="/workbench/:assignmentId" element={<WorkbenchPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('及格线 90');
+    fireEvent.click(screen.getByRole('button', { name: '提交作业' }));
+    expect(await screen.findByText('95')).toBeInTheDocument();
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([
+      ['my-submissions'], ['assignment-submissions', 'a-exam'],
+      ['my-submissions'], ['leaderboard'], ['assignment-submissions', 'a-exam'], ['submission-detail', 'sub-new'],
+    ]);
+
+    mocks.latestGrading.mockResolvedValue({ ...verdict, id: 'g-regrade', score: 98 });
+    mocks.listAssignmentSubmissions.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '刷新评测' }));
+    expect(await screen.findByText('98')).toBeInTheDocument();
+    expect(mocks.listAssignmentSubmissions).toHaveBeenCalledWith('a-exam');
+    expect(invalidate).toHaveBeenCalledTimes(6);
+  });
+
+  it('WorkbenchPage invalidates the originating assignment after navigation and keeps the next assignment clean', async () => {
+    mocks.getAssignment.mockImplementation(async (id) => ({ problem_id: 'P001', pass_score: id === 'a-1' ? 81 : 82 }));
+    const accepted = { id: 'old-sub', public_code: 'OLD-SUB', attempt_no: 1 };
+    let acceptedOnServer = false;
+    mocks.listAssignmentSubmissions.mockImplementation(async (id) => id === 'a-1' && acceptedOnServer ? [accepted] : []);
+    mocks.latestGrading.mockResolvedValue(null);
+    let finishSubmission!: (receipt: object) => void;
+    let finishSelfTest!: (result: CellResult) => void;
+    mocks.submitCode.mockImplementation(() => new Promise((resolve) => { finishSubmission = resolve; }));
+    mocks.runCell.mockImplementation(() => new Promise((resolve) => { finishSelfTest = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+    client.setQueryData(['assignment-submissions', 'a-1'], []);
+    client.setQueryData(['my-submissions', 'student'], []);
+
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/workbench/a-1']}>
+          <Link to="/workbench/a-1">上一项作业</Link>
+          <Link to="/workbench/b">下一项作业</Link>
+          <Routes><Route path="/workbench/:assignmentId" element={<WorkbenchPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('及格线 81');
+    fireEvent.click(screen.getByRole('button', { name: '本地自测' }));
+    await waitFor(() => expect(mocks.runCell).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '提交作业' }));
+    await waitFor(() => expect(mocks.submitCode).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('link', { name: '下一项作业' }));
+    await screen.findByText('及格线 82');
+
+    await act(async () => {
+      acceptedOnServer = true;
+      finishSubmission({ submission_id: 'old-sub', public_code: 'OLD-SUB', grading_id: 'old-grading' });
+      finishSelfTest({ ok: false, stdout: '', error: 'old-self-test', errorType: null });
+    });
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([
+      ['my-submissions'], ['assignment-submissions', 'a-1'],
+    ]);
+    expect(client.getQueryState(['my-submissions', 'student'])?.isInvalidated).toBe(true);
+    expect(mocks.latestGrading).not.toHaveBeenCalled();
+    expect(screen.queryByText(/OLD-SUB|old-self-test/)).toBeNull();
+    expect(screen.getByRole('button', { name: '本地自测' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '提交作业' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('link', { name: '上一项作业' }));
+    expect(await screen.findByText(/最近提交：第 1 次 · OLD-SUB/)).toBeInTheDocument();
+  });
+
+  it('WorkbenchPage tracks two accepted submissions through both terminal verdicts', async () => {
+    mocks.getAssignment.mockResolvedValue({ problem_id: 'P001', pass_score: 90 });
+    mocks.listAssignmentSubmissions.mockResolvedValue([]);
+    mocks.submitCode
+      .mockResolvedValueOnce({ submission_id: 'sub-1', grading_id: 'g-1', attempt_no: 1, public_code: 'SUB-FIRST' })
+      .mockResolvedValueOnce({ submission_id: 'sub-2', grading_id: 'g-2', attempt_no: 2, public_code: 'SUB-SECOND' });
+    const scores = new Map<string, number>();
+    mocks.latestGrading.mockImplementation(async (id: string) => ({
+      id: id.replace('sub-', 'g-'),
+      submission_id: id,
+      status: scores.has(id) ? 'done' : 'queued',
+      score: scores.get(id) ?? null,
+      passed: scores.has(id),
+    }));
+    const client = new QueryClient();
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+    const invalidatedKeys = () => invalidate.mock.calls.map(([filter]) => filter?.queryKey);
+    const acceptedKeys = [['my-submissions'], ['assignment-submissions', 'a-1']];
+
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/workbench/a-1']}>
+          <Routes><Route path="/workbench/:assignmentId" element={<WorkbenchPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('及格线 90');
+    fireEvent.click(screen.getByRole('button', { name: '提交作业' }));
+    expect(await screen.findByText(/SUB-FIRST/)).toBeInTheDocument();
+    expect(await screen.findByText('评测中')).toBeInTheDocument();
+    expect(invalidatedKeys()).toEqual(acceptedKeys);
+
+    fireEvent.click(screen.getByRole('button', { name: '提交作业' }));
+    expect(await screen.findByText(/SUB-SECOND/)).toBeInTheDocument();
+    await waitFor(() => expect(client.getQueryData(['grading', 'sub-2'])).toMatchObject({ status: 'queued' }));
+    expect(invalidatedKeys()).toEqual([...acceptedKeys, ...acceptedKeys]);
+
+    scores.set('sub-2', 97);
+    fireEvent.click(screen.getByRole('button', { name: '刷新评测' }));
+    expect(await screen.findByText('97')).toBeInTheDocument();
+    expect(invalidatedKeys()).toContainEqual(['submission-detail', 'sub-2']);
+
+    scores.set('sub-1', 91);
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['grading', 'sub-1'], type: 'active' });
+    });
+    await waitFor(() => expect(invalidatedKeys()).toContainEqual(['submission-detail', 'sub-1']));
+    expect(screen.queryByText('91')).toBeNull();
+    expect(screen.getByText('97')).toBeInTheDocument();
+    expect(invalidatedKeys().filter((key) => key?.[0] === 'leaderboard')).toHaveLength(2);
+    expect(invalidatedKeys().filter((key) => key?.[0] === 'assignment-submissions')).toHaveLength(4);
+    expect(invalidatedKeys().filter((key) => key?.[0] === 'my-submissions')).toHaveLength(4);
+
+    scores.delete('sub-2');
+    fireEvent.click(screen.getByRole('button', { name: '刷新评测' }));
+    expect(await screen.findByText('评测中')).toBeInTheDocument();
+    scores.set('sub-2', 97);
+    fireEvent.click(screen.getByRole('button', { name: '刷新评测' }));
+    expect(await screen.findByText('97')).toBeInTheDocument();
+    expect(invalidatedKeys().filter((key) => key?.[0] === 'submission-detail')).toEqual([
+      ['submission-detail', 'sub-2'], ['submission-detail', 'sub-1'],
+    ]);
+  });
+
+  it('WorkbenchPage saves drafts after a debounce and cancels pending saves on template reset', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    });
+    mocks.getAssignment.mockResolvedValue({
+      id: 'a-draft',
+      course_id: 'c-1',
+      problem_id: 'P001',
+      pass_score: 90,
+      n_instances: 3,
+      due_at: null,
+      score_policy: 'highest_before_due',
+      integrity_policy: 'standard',
+    });
+    mocks.listAssignmentSubmissions.mockResolvedValue([]);
+
+    try {
+      renderWithQuery(
+        <MemoryRouter initialEntries={['/workbench/a-draft']}>
+          <Routes>
+            <Route path="/workbench/:assignmentId" element={<WorkbenchPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      await screen.findByText('及格线 90');
+      fireEvent.click(screen.getByRole('button', { name: '代码' }));
+      const editor = EditorView.findFromDOM(screen.getByRole('textbox', { name: '作业代码编辑器' }))!;
+      const template = editor.state.doc.toString();
+      const draftKey = 'scip-oj.draft.a-draft';
+      const draft = `${template}\n# saved draft`;
+
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: draft } });
+          vi.advanceTimersByTime(249);
+        });
+        expect(localStorage.getItem(draftKey)).toBeNull();
+        act(() => vi.advanceTimersByTime(1));
+        expect(localStorage.getItem(draftKey)).toBe(draft);
+
+        act(() => {
+          editor.dispatch({ changes: { from: editor.state.doc.length, insert: '\n# pending edit' } });
+        });
+        fireEvent.click(screen.getByRole('button', { name: '恢复模板' }));
+        expect(localStorage.getItem(draftKey)).toBeNull();
+
+        act(() => vi.advanceTimersByTime(301));
+        expect(localStorage.getItem(draftKey)).toBeNull();
+        expect(editor.state.doc.toString()).toBe(template);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('LessonPage interrupts a running lesson and displays the elapsed time for a later cell run', async () => {
+    const kernel = {};
+    let resolveFirstRun!: (result: CellResult) => void;
+    const firstRun = new Promise<CellResult>((resolve) => {
+      resolveFirstRun = resolve;
+    });
+    const result: CellResult = {
+      ok: true,
+      stdout: 'ok\n',
+      error: null,
+      errorType: null,
+      elapsedMs: 17,
+    };
+    mocks.loadKernel.mockResolvedValue(kernel);
+    mocks.runCell.mockReturnValueOnce(firstRun).mockResolvedValueOnce(result);
+
+    renderWithQuery(
+      <MemoryRouter initialEntries={[`/learn/${lessons[0]!.id}`]}>
+        <Routes>
+          <Route path="/learn/:lessonId" element={<LessonPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '全部运行' }));
+    const stopButton = screen.getByRole('button', { name: '停止运行' });
+    await waitFor(() => expect(mocks.runCell).toHaveBeenCalledTimes(1));
+    fireEvent.click(stopButton);
+    expect(mocks.interruptKernel).toHaveBeenCalledTimes(1);
+    expect(stopButton).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirstRun(result);
+    });
+    expect(screen.queryByText('17 ms')).not.toBeInTheDocument();
+    expect(mocks.runCell).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getAllByRole('button', { name: '运行' })[0]!);
+    expect(await screen.findByText('17 ms')).toBeInTheDocument();
+    expect(mocks.runCell).toHaveBeenCalledTimes(2);
   });
 
   it('CoursePage switches leaderboard filter between overall and specific problem_id', async () => {

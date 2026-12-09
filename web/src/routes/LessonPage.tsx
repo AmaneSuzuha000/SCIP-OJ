@@ -6,7 +6,8 @@ import { MarkdownCell } from '@/features/notebook/MarkdownCell';
 import { lessons, type LessonCell } from '@/features/notebook/lessons';
 import {
   loadKernel,
-  resetKernel,
+  interruptKernel,
+  prewarmKernel,
   resetKernelNamespace,
   runCell,
   type CellResult,
@@ -31,44 +32,64 @@ export function LessonPage() {
   const [runningAll, setRunningAll] = useState(false);
   const kernel = useRef<Awaited<ReturnType<typeof loadKernel>> | null>(null);
 
+  const runGeneration = useRef(0);
+
+  useEffect(() => prewarmKernel({ requireWarmCache: false, delayMs: 1200 }), []);
+
   useEffect(() => {
     void resetKernelNamespace();
     kernel.current = null;
     setStates({});
     setEdits({});
+    setRunningAll(false);
     setKernelError(null);
     setProgress(null);
+    return () => { runGeneration.current += 1; };
   }, [lessonId]);
 
-  const ensureKernel = useCallback(async () => {
+  const ensureKernel = useCallback(async (generation: number) => {
     if (kernel.current) return kernel.current;
     try {
-      kernel.current = await loadKernel(setProgress);
-      return kernel.current;
+      const ready = await loadKernel((next) => {
+        if (generation === runGeneration.current) setProgress(next);
+      });
+      if (generation !== runGeneration.current) return null;
+      kernel.current = ready;
+      setKernelError(null);
+      return ready;
     } catch (cause) {
-      setKernelError(cause instanceof Error ? cause.message : String(cause));
+      if (generation === runGeneration.current) {
+        setKernelError(cause instanceof Error ? cause.message : String(cause));
+      }
       throw cause;
     }
   }, []);
 
   const execute = useCallback(
     async (index: number, code: string) => {
+      const generation = runGeneration.current;
       setStates((prev) => ({ ...prev, [index]: { kind: 'running' } }));
       try {
-        const pyodide = await ensureKernel();
+        const pyodide = await ensureKernel(generation);
+        if (!pyodide || generation !== runGeneration.current) return null;
         const result = await runCell(pyodide, code);
+        if (generation !== runGeneration.current) return null;
         setStates((prev) => ({ ...prev, [index]: { kind: 'done', result } }));
         return result;
       } catch {
-        setStates((prev) => ({ ...prev, [index]: { kind: 'idle' } }));
+        if (generation === runGeneration.current) {
+          setStates((prev) => ({ ...prev, [index]: { kind: 'idle' } }));
+        }
         return null;
       }
     },
     [ensureKernel],
   );
 
+  const busy = runningAll || Object.values(states).some((state) => state.kind === 'running');
   const runAll = useCallback(async () => {
-    if (!lesson || runningAll) return;
+    if (!lesson || busy) return;
+    const generation = runGeneration.current;
     setRunningAll(true);
     try {
       for (let index = 0; index < lesson.cells.length; index += 1) {
@@ -76,27 +97,29 @@ export function LessonPage() {
         if (!cell || cell.kind !== 'code') continue;
         const code = edits[index] ?? cell.source;
         const result = await execute(index, code);
-        if (!result?.ok) break;
+        if (generation !== runGeneration.current || !result?.ok) break;
       }
     } finally {
-      setRunningAll(false);
+      if (generation === runGeneration.current) setRunningAll(false);
     }
-  }, [lesson, runningAll, edits, execute]);
+  }, [lesson, busy, edits, execute]);
+
+  const stop = useCallback(() => {
+    runGeneration.current += 1;
+    interruptKernel();
+    kernel.current = null;
+    setRunningAll(false);
+    setProgress(null);
+    setKernelError(null);
+    setStates((prev) => Object.fromEntries(Object.entries(prev).filter(([, state]) => state.kind !== 'running')));
+  }, []);
 
   const resetEnv = useCallback(async () => {
-    const wasBusy =
-      runningAll || Object.values(states).some((state) => state.kind === 'running');
-    setRunningAll(false);
+    if (busy) stop();
     setStates({});
     setKernelError(null);
-    if (wasBusy) {
-      resetKernel();
-      kernel.current = null;
-      setProgress(null);
-      return;
-    }
-    await resetKernelNamespace();
-  }, [runningAll, states]);
+    if (!busy) await resetKernelNamespace();
+  }, [busy, stop]);
 
   if (!lesson) {
     return (
@@ -109,7 +132,6 @@ export function LessonPage() {
     );
   }
 
-  const busy = runningAll || Object.values(states).some((state) => state.kind === 'running');
   let codeCounter = 0;
 
   return (
@@ -130,6 +152,7 @@ export function LessonPage() {
             <Button variant="secondary" onClick={() => void resetEnv()} size="sm">
               重置环境
             </Button>
+            {busy ? <Button variant="secondary" onClick={stop} size="sm">停止运行</Button> : null}
             <Button onClick={runAll} disabled={busy} size="sm">
               {runningAll ? '运行中…' : '全部运行'}
             </Button>
@@ -164,7 +187,7 @@ export function LessonPage() {
               state={states[index] ?? { kind: 'idle' }}
               busy={busy}
               onChange={(value) => setEdits((prev) => ({ ...prev, [index]: value }))}
-              onRun={() => execute(index, edits[index] ?? cell.source)}
+              onRun={() => { if (!busy) void execute(index, edits[index] ?? cell.source); }}
             />
           );
         })}
@@ -193,7 +216,7 @@ function KernelStatus({
       </div>
     );
   }
-  if (!progress || progress.stage === 'ready') {
+  if (!progress || progress.stage === 'ready' || (progress.stage === 'running' && !busy)) {
     return busy ? null : (
       <p className="text-xs text-tertiary">
         点击「全部运行」或单个代码单元右上角「运行」，首次会自动初始化求解环境。
@@ -237,6 +260,9 @@ function CodeCell({
               {state.result.ok ? '执行完成' : '出错'}
             </Badge>
           ) : null}
+          {state.kind === 'done' && state.result.elapsedMs !== undefined ? (
+            <Badge tone="neutral">{state.result.elapsedMs} ms</Badge>
+          ) : null}
           <Button variant="secondary" size="sm" onClick={onRun} disabled={busy}>
             {running ? '运行中…' : '运行'}
           </Button>
@@ -246,6 +272,8 @@ function CodeCell({
         <CodeEditor
           value={source}
           onChange={onChange}
+          onRun={onRun}
+          runOnShiftEnter
           readOnly={running}
           minHeight={140}
           ariaLabel={autoFocused ? '第一个代码单元' : '代码单元'}

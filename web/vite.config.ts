@@ -68,12 +68,13 @@ export default defineConfig({
   resolve: { alias: { '@': resolve(process.cwd(), 'src') } },
   build: {
     outDir: 'dist',
-    sourcemap: true,
+    sourcemap: process.env.VITE_SOURCEMAP === 'true',
     rollupOptions: {
       output: {
         manualChunks: {
           react: ['react', 'react-dom', 'react-router-dom'],
           supabase: ['@supabase/supabase-js'],
+          codemirror: ['@codemirror/state', '@codemirror/view', '@codemirror/commands', '@codemirror/lang-python', '@codemirror/theme-one-dark'],
         },
       },
     },

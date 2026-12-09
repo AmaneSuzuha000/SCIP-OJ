@@ -3,13 +3,24 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.118.0";
 
+const SECRET_TTL_MS = 60_000;
+const secretCache = new Map<string, { value: string | null; expiresAt: number }>();
+
 export async function getPlatformSecret(
   supabase: SupabaseClient,
   name: string,
+  options?: { bypassCache?: boolean },
 ): Promise<string | null> {
   // 1. 优先从 Deno.env 获取
   const fromEnv = Deno.env.get(name);
   if (fromEnv) return fromEnv;
+
+  const bypassCache = options?.bypassCache || name === "GRADE_CALLBACK_SECRET";
+  if (!bypassCache) {
+    const cached = secretCache.get(name);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    secretCache.delete(name);
+  }
 
   // 2. 回退查询 platform_secrets 表
   try {
@@ -23,11 +34,17 @@ export async function getPlatformSecret(
       console.warn(`[Secrets] 读取 platform_secrets [${name}] 失败:`, error.message);
       return null;
     }
-    return data?.value ?? null;
+    const value = data?.value ?? null;
+    if (!bypassCache) secretCache.set(name, { value, expiresAt: Date.now() + SECRET_TTL_MS });
+    return value;
   } catch (err: any) {
     console.warn(`[Secrets] 读取 platform_secrets [${name}] 异常:`, err?.message || err);
     return null;
   }
+}
+
+export function getPlatformSecrets(supabase: SupabaseClient, names: readonly string[]): Promise<(string | null)[]> {
+  return Promise.all(names.map((name) => getPlatformSecret(supabase, name)));
 }
 
 /** 创建默认的 Supabase 服务端 Service Client */

@@ -49,6 +49,7 @@ def _run_isolated(code_path: Path, instance: dict[str, Any], timeout_sec: int) -
             "--mount", f"type=bind,src={code_path.resolve()},dst=/sandbox/submission.py,readonly",
             "-e", "PYTHONDONTWRITEBYTECODE=1", IMAGE,
         ]
+        needs_cleanup = True
         try:
             try:
                 proc = subprocess.Popen(
@@ -84,6 +85,8 @@ def _run_isolated(code_path: Path, instance: dict[str, Any], timeout_sec: int) -
                         except OSError:
                             pass
                 returncode = proc.wait(timeout=timeout_sec + 5)
+                if returncode in (0, 2):
+                    needs_cleanup = False
             except subprocess.TimeoutExpired:
                 proc.kill()
                 try:
@@ -118,8 +121,8 @@ def _run_isolated(code_path: Path, instance: dict[str, Any], timeout_sec: int) -
             student_errors = [x[len(ERROR_PREFIX):] for x in lines if x.startswith(ERROR_PREFIX)]
             return None, (student_errors[-1][:400] if student_errors else "代码异常或输出超限")
         finally:
-            # Ensure orphaned containers are stopped if the docker CLI timed out.
-            if cidfile.exists():
+            # Normal worker exits are already removed by docker run --rm.
+            if needs_cleanup and cidfile.exists():
                 container_id = cidfile.read_text().strip()
                 if container_id and all(c in "0123456789abcdef" for c in container_id):
                     subprocess.run(["docker", "rm", "-f", container_id],

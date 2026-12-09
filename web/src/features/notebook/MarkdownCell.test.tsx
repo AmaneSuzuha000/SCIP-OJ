@@ -1,7 +1,9 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import katex from 'katex';
+import { describe, expect, it, vi } from 'vitest';
 import { MarkdownCell } from '@/features/notebook/MarkdownCell';
+import { MathSpan } from '@/features/notebook/MathSpan';
 
 /**
  * The course material writes TeX two ways: the notebooks and problem
@@ -54,6 +56,26 @@ describe('markdown formulas', () => {
     const { container } = render(<MarkdownCell source={'$$x^2 + y^2$$'} />);
     expect(await screen.findByText('x', {}, { timeout: 5000 })).toBeInTheDocument();
     expect(container.querySelector('.katex-display')).not.toBeNull();
+  });
+
+  it('reuses KaTeX markup across mounts with distinct inline and display entries', () => {
+    const tex = 'q^{127}';
+    const renderMath = vi.spyOn(katex, 'renderToString');
+    try {
+      const first = render(<><MathSpan tex={tex} display /><MathSpan tex={tex} display={false} /></>);
+      const display = first.container.children[0]!.innerHTML;
+      const inline = first.container.children[1]!.innerHTML;
+      expect(display).toContain('katex-display');
+      expect(inline).not.toContain('katex-display');
+      first.unmount();
+
+      const repeated = render(<><MathSpan tex={tex} display={false} /><MathSpan tex={tex} display /></>);
+      expect(repeated.container.children[0]!.innerHTML).toBe(inline);
+      expect(repeated.container.children[1]!.innerHTML).toBe(display);
+      expect(renderMath).toHaveBeenCalledTimes(2);
+    } finally {
+      renderMath.mockRestore();
+    }
   });
 
   it('leaves a lone dollar sign alone', () => {

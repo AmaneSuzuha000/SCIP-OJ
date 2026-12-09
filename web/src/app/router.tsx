@@ -1,36 +1,23 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import { createBrowserRouter } from 'react-router-dom';
+import { routeLoaders } from '@/app/routeLoaders';
 import { AppShell } from '@/components/AppShell';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { RequireAccess } from '@/components/RequireAccess';
 import { Spinner } from '@/components/ui';
 
-// Route-level splitting keeps first paint free of the editor and anything a
-// given visitor never opens.
-const HomePage = lazy(() => import('@/routes/HomePage').then((m) => ({ default: m.HomePage })));
-const CoursePage = lazy(() => import('@/routes/CoursePage').then((m) => ({ default: m.CoursePage })));
-const WorkbenchPage = lazy(() =>
-  import('@/routes/WorkbenchPage').then((m) => ({ default: m.WorkbenchPage })),
-);
-const LearnPage = lazy(() => import('@/routes/LearnPage').then((m) => ({ default: m.LearnPage })));
-const DocsPage = lazy(() => import('@/routes/DocsPage').then((m) => ({ default: m.DocsPage })));
-const DocPage = lazy(() => import('@/routes/DocPage').then((m) => ({ default: m.DocPage })));
-const LessonPage = lazy(() =>
-  import('@/routes/LessonPage').then((m) => ({ default: m.LessonPage })),
-);
-const SubmissionsPage = lazy(() =>
-  import('@/routes/SubmissionsPage').then((m) => ({ default: m.SubmissionsPage })),
-);
-const TeacherPage = lazy(() =>
-  import('@/routes/TeacherPage').then((m) => ({ default: m.TeacherPage })),
-);
-const LoginPage = lazy(() => import('@/routes/LoginPage').then((m) => ({ default: m.LoginPage })));
-const AuthCallbackPage = lazy(() =>
-  import('@/routes/AuthCallbackPage').then((m) => ({ default: m.AuthCallbackPage })),
-);
-const NotFoundPage = lazy(() =>
-  import('@/routes/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
-);
+const HomePage = lazy(routeLoaders['/']);
+const CoursePage = lazy(routeLoaders['/course/:courseId']);
+const WorkbenchPage = lazy(routeLoaders['/workbench/:assignmentId']);
+const LearnPage = lazy(routeLoaders['/learn']);
+const DocsPage = lazy(routeLoaders['/docs']);
+const DocPage = lazy(routeLoaders['/docs/:docId']);
+const LessonPage = lazy(routeLoaders['/learn/:lessonId']);
+const SubmissionsPage = lazy(routeLoaders['/submissions']);
+const TeacherPage = lazy(routeLoaders['/teacher']);
+const LoginPage = lazy(routeLoaders['/login']);
+const AuthCallbackPage = lazy(routeLoaders['/auth/callback']);
+const NotFoundPage = lazy(routeLoaders['*']);
 
 /**
  * Every route goes through here, so one boundary covers the whole app: a page

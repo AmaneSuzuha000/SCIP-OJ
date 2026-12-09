@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Prec } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -42,9 +42,13 @@ const lightEditorTheme = EditorView.theme(
   { dark: false },
 );
 
+const externalValue = Annotation.define<boolean>();
+
 interface CodeEditorProps {
   value: string;
   onChange: (next: string) => void;
+  onRun?: () => void;
+  runOnShiftEnter?: boolean;
   readOnly?: boolean;
   ariaLabel?: string;
   blockPaste?: boolean;
@@ -57,6 +61,8 @@ interface CodeEditorProps {
 export function CodeEditor({
   value,
   onChange,
+  onRun,
+  runOnShiftEnter = false,
   readOnly = false,
   ariaLabel,
   blockPaste = false,
@@ -68,17 +74,26 @@ export function CodeEditor({
   const themeSlot = useRef(new Compartment());
   const readOnlySlot = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
+  const onRunRef = useRef(onRun);
+  const runOnShiftEnterRef = useRef(runOnShiftEnter);
   const onSignalRef = useRef(onSignal);
   const blockPasteRef = useRef(blockPaste);
   // Read resolved ('light' | 'dark') so system preference switches update CodeMirror cleanly.
   const resolvedTheme = useTheme((state) => state.resolved);
 
   onChangeRef.current = onChange;
+  onRunRef.current = onRun;
+  runOnShiftEnterRef.current = runOnShiftEnter;
   onSignalRef.current = onSignal;
   blockPasteRef.current = blockPaste;
 
   useEffect(() => {
     if (!host.current) return;
+    const run = () => {
+      if (!onRunRef.current) return false;
+      onRunRef.current();
+      return true;
+    };
     const state = EditorState.create({
       doc: value,
       extensions: [
@@ -86,6 +101,10 @@ export function CodeEditor({
         highlightActiveLineGutter(),
         highlightActiveLine(),
         history(),
+        Prec.highest(keymap.of([
+          { key: 'Mod-Enter', run },
+          { key: 'Shift-Enter', run: () => runOnShiftEnterRef.current && run() },
+        ])),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         python(),
         EditorView.lineWrapping,
@@ -116,7 +135,7 @@ export function CodeEditor({
           },
         }),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !update.transactions.some((tr) => tr.annotation(externalValue))) {
             onChangeRef.current(update.state.doc.toString());
             if (update.transactions.some((tr) => tr.isUserEvent('input'))) {
               onSignalRef.current?.('input');
@@ -158,6 +177,7 @@ export function CodeEditor({
     if (current !== value) {
       instance.dispatch({
         changes: { from: 0, to: current.length, insert: value },
+        annotations: externalValue.of(true),
       });
     }
   }, [value]);

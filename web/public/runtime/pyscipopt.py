@@ -16,8 +16,13 @@ PySCIPOpt inside the isolated container, so scores are unaffected.
 
 from __future__ import annotations
 
+import math
+import time
+from numbers import Real
+
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csc_matrix
 
 __all__ = ["Model", "quicksum", "Variable", "ConstraintError"]
 
@@ -101,7 +106,7 @@ class _Expr:
         for idx, value in rhs.coeffs.items():
             coeffs[idx] = coeffs.get(idx, 0.0) - value
         bound = rhs.const - self.const
-        return _Constraint(coeffs, sense, bound)
+        return _Constraint({idx: value for idx, value in coeffs.items() if value != 0.0}, sense, bound)
 
     def __repr__(self):
         return "Expr(" + repr(self.coeffs) + ", const=" + repr(self.const) + ")"
@@ -169,10 +174,8 @@ TIMELIMIT = "timelimit"
 
 _SCIP_STATUS_BY_MILP = {
     0: OPTIMAL,
-    1: TIMELIMIT,
     2: INFEASIBLE,
     3: UNBOUNDED,
-    4: NODELIMIT,
 }
 
 
@@ -184,10 +187,22 @@ def _as_expr(value):
 
 def quicksum(terms):
     """Sum an iterable of expressions, like pyscipopt.quicksum."""
-    total = _Expr()
+    coeffs = {}
+    const = 0.0
     for term in terms:
-        total = total + term
-    return total
+        if isinstance(term, _Expr):  # includes Variable
+            const += term.const
+            for idx, value in term.coeffs.items():
+                new_val = coeffs.get(idx, 0.0) + value
+                if new_val != 0.0:
+                    coeffs[idx] = new_val
+                elif idx in coeffs:
+                    del coeffs[idx]
+        elif isinstance(term, (int, float, np.integer, np.floating)):
+            const += float(term)
+        else:
+            raise TypeError(f"Unsupported quicksum term: {type(term).__name__}")
+    return _Expr(coeffs, const)
 
 
 class Model:
@@ -197,11 +212,9 @@ class Model:
         self.name = name
         self._vars: list[Variable] = []
         self._cons: list[_Constraint] = []
-        self._objective = _Expr()
+        self._objective = None
         self._sense = "minimize"
-        self._solution: dict[int, float] = {}
-        self._status = "unknown"
-        self._objval = None
+        self.freeTransform()
         self._verbose = True
         self._params: dict[str, object] = {}
 
@@ -210,12 +223,17 @@ class Model:
         self._verbose = not flag
 
     def setParam(self, name, value):
+        name = str(name)
+        if name in ("limits/time", "limits/gap"):
+            if isinstance(value, bool) or not isinstance(value, Real) or not 0 <= value < math.inf:
+                raise ValueError(f"{name} must be a finite non-negative real number")
         if name == "display/verblevel":
             self._verbose = bool(value)
         else:
-            self._params[str(name)] = value
+            self._params[name] = value
 
     def addVar(self, name="", vtype="C", lb=0.0, ub=None, obj=0.0):
+        vtype = str(vtype).upper()
         if vtype not in ("C", "B", "I"):
             raise NotImplementedError("暂不支持变量类型 " + str(vtype))
         if vtype == "B":
@@ -247,18 +265,40 @@ class Model:
         self._sense = "maximize"
 
     # ---- solving ----------------------------------------------------
+    def freeTransform(self):
+        self._solution: dict[int, float] = {}
+        self._status = "unknown"
+        self._objval = None
+        self._gap: float = _INF
+        self._solving_time: float = 0.0
+
     def optimize(self):
+        self.freeTransform()
+        start = time.perf_counter()
+        try:
+            self._optimize()
+        finally:
+            self._solving_time = time.perf_counter() - start
+
+    def _optimize(self):
         if not self._vars:
             raise ConstraintError("模型没有任何变量")
 
+        obj_const = float(self._objective.const) if self._objective is not None else 0.0
+        if not math.isfinite(obj_const):
+            raise ConstraintError("Objective constant must be finite")
+
+        time_limit = self._params.get("limits/time", math.inf)
+        if time_limit == 0.0:
+            self._status = TIMELIMIT
+            return
+
         count = len(self._vars)
         c = np.zeros(count)
-        if self._objective.coeffs or self._objective.const != 0.0:
+        if self._objective is not None:
             for idx, value in self._objective.coeffs.items():
                 c[idx] = value
-            obj_const = float(self._objective.const)
         else:
-            obj_const = 0.0
             for var in self._vars:
                 if var.obj:
                     c[var.index] = var.obj
@@ -274,33 +314,72 @@ class Model:
             lower[var.index] = var.lb
             upper[var.index] = var.ub
 
-        rows, lows, highs = [], [], []
+        data, row_idx, col_idx = [], [], []
+        lows, highs = [], []
         for con in self._cons:
-            row = np.zeros(count)
-            for idx, value in con.coeffs.items():
-                row[idx] = value
-            rows.append(row)
-            if con.sense == "<=":
-                lows.append(-_INF)
-                highs.append(con.bound)
-            elif con.sense == ">=":
-                lows.append(con.bound)
-                highs.append(_INF)
-            else:
-                lows.append(con.bound)
-                highs.append(con.bound)
+            if math.isnan(con.bound):
+                raise ConstraintError("Constraint bound is NaN")
+            low = -_INF if con.sense == "<=" else con.bound
+            high = _INF if con.sense == ">=" else con.bound
+            if not con.coeffs:
+                if low > 1e-9 or high < -1e-9:
+                    self._status = INFEASIBLE
+                    return
+                continue
+            row = len(lows)
+            for col, value in con.coeffs.items():
+                data.append(value)
+                row_idx.append(row)
+                col_idx.append(col)
+            lows.append(low)
+            highs.append(high)
 
-        constraints = [LinearConstraint(np.array(rows), np.array(lows), np.array(highs))] if rows else []
-        result = milp(c=c, constraints=constraints, integrality=integrality, bounds=Bounds(lower, upper))
+        constraints = []
+        if lows:
+            matrix = csc_matrix((data, (row_idx, col_idx)), shape=(len(lows), count))
+            constraints.append(LinearConstraint(matrix, lows, highs))
 
-        self._status = _SCIP_STATUS_BY_MILP.get(result.status, "unknown")
-        if self._status == OPTIMAL:
+        options = {}
+        if time_limit < 1e19:
+            options["time_limit"] = float(time_limit)
+        gap_limit = self._params.get("limits/gap", math.inf)
+        if gap_limit < 1e19:
+            options["mip_rel_gap"] = float(gap_limit)
+
+        result = milp(c=c, constraints=constraints, integrality=integrality,
+                      bounds=Bounds(lower, upper), options=options)
+        status = _SCIP_STATUS_BY_MILP.get(result.status, "unknown")
+        if result.status in (1, 4):
+            message = str(getattr(result, "message", "")).lower()
+            if result.status == 1 and any(phrase in message for phrase in ("time limit", "timelimit")):
+                status = TIMELIMIT
+            elif any(phrase in message for phrase in (
+                "node limit", "iteration limit", "maximum number of nodes", "maximum number of iterations",
+            )):
+                status = NODELIMIT
+
+        final_obj = None
+        if result.fun is not None:
+            raw_obj = float(result.fun)
+            if self._sense == "maximize":
+                raw_obj = -raw_obj
+            final_obj = raw_obj + obj_const
+            if not math.isfinite(raw_obj) or not math.isfinite(final_obj):
+                # optimize() already cleared the previous incumbent and status.
+                return
+
+        self._status = status
+        if (status in (OPTIMAL, TIMELIMIT, NODELIMIT) and final_obj is not None
+                and result.x is not None and bool(np.all(np.isfinite(result.x)))):
             self._solution = {i: float(result.x[i]) for i in range(count)}
-            raw_obj = float(-result.fun) if self._sense == "maximize" else float(result.fun)
-            self._objval = raw_obj + obj_const
-        else:
-            self._solution = {}
-            self._objval = None
+            self._objval = final_obj
+            gap = getattr(result, "mip_gap", None)
+            if gap is not None:
+                gap = float(gap)
+                if math.isfinite(gap) and gap >= 0:
+                    self._gap = gap
+            elif self._status == OPTIMAL or not integrality.any():
+                self._gap = 0.0
 
     # ---- querying ---------------------------------------------------
     def getStatus(self):
@@ -346,3 +425,12 @@ class Model:
 
     def getNVars(self):
         return len(self._vars)
+
+    def getNConss(self):
+        return len(self._cons)
+
+    def getSolvingTime(self):
+        return self._solving_time
+
+    def getGap(self):
+        return self._gap

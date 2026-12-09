@@ -17,6 +17,26 @@ try {
     await exec(await readFile(`supabase/migrations/${file}`,'utf8'));
   }
   console.log('All application migrations loaded');
+  const perfIndexes = ['idx_gradings_submission_latest', 'idx_enrollments_user_course'];
+  const { rows: installedIndexes } = await query(
+    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1::text[])",
+    [perfIndexes],
+  );
+  assert.deepEqual(installedIndexes.map(row => row.indexname).sort(), perfIndexes.sort());
+  await exec('BEGIN');
+  try {
+    await exec('SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;');
+    const { rows: gradingPlan } = await query(`EXPLAIN SELECT id FROM public.gradings WHERE submission_id = $1
+      ORDER BY created_at DESC, id DESC LIMIT 1`, [randomUUID()]);
+    const { rows: enrollmentPlan } = await query(
+      `EXPLAIN SELECT course_id, role FROM public.enrollments WHERE user_id = $1`, [randomUUID()],
+    );
+    assert.match(gradingPlan.map(row => row['QUERY PLAN']).join('\n'), /\bidx_gradings_submission_latest\b/);
+    assert.match(enrollmentPlan.map(row => row['QUERY PLAN']).join('\n'), /\bidx_enrollments_user_course\b/);
+  } finally {
+    await exec('ROLLBACK');
+  }
+  console.log('Verified both performance indexes and their selection in EXPLAIN plans');
   const student=randomUUID(),teacher=randomUUID(),stranger=randomUUID(),course=randomUUID(),assignment=randomUUID();
   await query(`INSERT INTO auth.users(id,email) VALUES($1,'s@test.invalid'),($2,'t@test.invalid'),($3,'x@test.invalid')`,[student,teacher,stranger]);
   await query(`UPDATE public.profiles SET student_no='TEST-STUDENT' WHERE user_id=$1`,[student]);

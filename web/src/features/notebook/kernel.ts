@@ -17,9 +17,11 @@
  * This is the PRACTICE path only. Formal grades are produced by real PySCIPOpt
  * inside the isolated container, so nothing here can influence a score.
  */
-import type { CellResult, KernelProgress } from './kernel-protocol';
+import { RUNTIME_CACHE_NAME, RUNTIME_READY_MARKER, type CellResult, type KernelProgress } from './kernel-protocol';
 
 export type { CellResult, KernelProgress };
+
+const BASE = import.meta.env.BASE_URL || '/';
 
 type ProgressFn = (progress: KernelProgress) => void;
 
@@ -37,6 +39,8 @@ export class Kernel {
   private worker: Worker | null = null;
   private booting: Promise<void> | null = null;
   private booted = false;
+  private bootResolve: (() => void) | null = null;
+  private bootReject: ((reason?: unknown) => void) | null = null;
   private seq = 0;
   private pending = new Map<number, (result: CellResult) => void>();
   private resetPending = new Map<number, () => void>();
@@ -47,13 +51,16 @@ export class Kernel {
   }
 
   setProgress(onProgress?: ProgressFn) {
-    this.progress = onProgress;
+    if (onProgress !== undefined) this.progress = onProgress;
   }
 
   private spawn(): Worker {
     const worker = new Worker(new URL('./kernel-worker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (event: MessageEvent<Record<string, unknown>>) => this.receive(event.data);
+    worker.onmessage = (event: MessageEvent<Record<string, unknown>>) => {
+      if (this.worker === worker) this.receive(event.data);
+    };
     worker.onerror = (event: ErrorEvent) => {
+      if (this.worker !== worker) return;
       this.abort('Python 运行时崩溃：' + (event.message || '未知错误'));
     };
     return worker;
@@ -61,6 +68,14 @@ export class Kernel {
 
   /** Long-lived handler: progress, results, and a crash mid-run. */
   private receive(data: Record<string, unknown>) {
+    if (data.type === 'ready') {
+      this.booted = true;
+      this.booting = null;
+      this.bootResolve?.();
+      this.bootResolve = null;
+      this.bootReject = null;
+      return;
+    }
     if (data.type === 'progress') {
       this.progress?.(data.progress as KernelProgress);
       return;
@@ -95,6 +110,9 @@ export class Kernel {
     this.pending.clear();
     const resets = [...this.resetPending.values()];
     this.resetPending.clear();
+    this.bootReject?.(new Error(reason));
+    this.bootReject = null;
+    this.bootResolve = null;
     this.worker?.terminate();
     this.worker = null;
     this.booting = null;
@@ -105,37 +123,23 @@ export class Kernel {
     for (const done of resets) done();
   }
 
-  /**
-   * Boot the interpreter. Idempotent, and a terminated worker reboots here.
-   *
-   * The one-shot listener cleans itself up; receive() stays attached for the
-   * life of the worker to carry progress and results.
-   */
+  /** Boot once per worker. A terminated worker can start again here. */
   ready(): Promise<void> {
     if (this.booted && this.worker) return Promise.resolve();
     if (this.booting) return this.booting;
-    if (!this.worker) this.worker = this.spawn();
 
-    const worker = this.worker;
-    this.booting = new Promise<void>((resolve, reject) => {
-      const settle = (event: MessageEvent<Record<string, unknown>>) => {
-        if (event.data.type === 'ready') {
-          worker.removeEventListener('message', settle);
-          this.booted = true;
-          this.booting = null;
-          resolve();
-        } else if (event.data.type === 'boot-failed') {
-          worker.removeEventListener('message', settle);
-          reject(new Error(String(event.data.message ?? '无法启动 Python 环境')));
-        }
-      };
-      worker.addEventListener('message', settle);
-      worker.postMessage({ type: 'boot' });
-    }).catch((cause) => {
-      this.abort(cause instanceof Error ? cause.message : String(cause));
-      throw cause;
+    const boot = new Promise<void>((resolve, reject) => {
+      this.bootResolve = resolve;
+      this.bootReject = reject;
     });
-    return this.booting;
+    this.booting = boot;
+    try {
+      this.worker ??= this.spawn();
+      this.worker.postMessage({ type: 'boot' });
+    } catch (cause) {
+      this.abort(cause instanceof Error ? cause.message : String(cause));
+    }
+    return boot;
   }
 
   async run(code: string): Promise<CellResult> {
@@ -219,14 +223,18 @@ export function loadKernel(onProgress?: ProgressFn): Promise<Kernel> {
   bootPromise = kernel
     .ready()
     .then(() => {
+      if (bootingKernel !== kernel) throw new Error('Python kernel was reset during startup');
       singleton = kernel;
+      bootPromise = null;
       bootingKernel = null;
       return kernel;
     })
     .catch((cause) => {
       kernel.dispose();
-      bootingKernel = null;
-      bootPromise = null;
+      if (bootingKernel === kernel) {
+        bootingKernel = null;
+        bootPromise = null;
+      }
       throw cause;
     });
   return bootPromise;
@@ -238,6 +246,42 @@ export function resetKernel(): void {
   singleton = null;
   bootingKernel = null;
   bootPromise = null;
+}
+
+export function interruptKernel(): void {
+  resetKernel();
+}
+
+export function prewarmKernel(options?: { requireWarmCache?: boolean; delayMs?: number }): () => void {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined' || singleton || bootPromise) return () => {};
+  const { connection } = navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } };
+  if (connection?.saveData || ['slow-2g', '2g', '3g'].includes(connection?.effectiveType ?? '')) return () => {};
+
+  let cancelled = false;
+  const prewarm = async () => {
+    if (cancelled || singleton || bootPromise) return;
+    if (options?.requireWarmCache) {
+      try {
+        if (!(await window.caches.has(RUNTIME_CACHE_NAME))) return;
+        const cache = await window.caches.open(RUNTIME_CACHE_NAME);
+        const marker = new URL(BASE + 'runtime/pyodide/' + RUNTIME_READY_MARKER, window.location.href);
+        if (!(await cache.match(marker.href))) return;
+      } catch {
+        return;
+      }
+    }
+    if (!cancelled && !singleton && !bootPromise) await loadKernel().catch(() => {});
+  };
+
+  const idle = typeof window.requestIdleCallback === 'function';
+  const id = idle
+    ? window.requestIdleCallback(() => void prewarm(), { timeout: 2500 })
+    : window.setTimeout(() => void prewarm(), options?.delayMs ?? 1200);
+  return () => {
+    cancelled = true;
+    if (idle) window.cancelIdleCallback?.(id);
+    else window.clearTimeout(id);
+  };
 }
 
 export function resetKernelNamespace(): Promise<void> {

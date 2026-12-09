@@ -1,4 +1,5 @@
 import { NavLink, Outlet } from 'react-router-dom';
+import { prefetchRoute } from '@/app/routeLoaders';
 import { AccountMenu } from '@/components/AccountMenu';
 import { Button } from '@/components/ui';
 import { signOut } from '@/features/auth/api';
@@ -103,6 +104,8 @@ export function AppShell() {
                 key={item.to}
                 to={item.to}
                 end={item.end}
+                onMouseEnter={() => prefetchRoute(item.to, Boolean(profile && profile.role !== 'student'))}
+                onFocus={() => prefetchRoute(item.to, Boolean(profile && profile.role !== 'student'))}
                 className={({ isActive }) =>
                   [
                     'relative shrink-0 whitespace-nowrap rounded-[var(--radius-md)] px-3 py-1.5 text-sm transition-colors duration-[var(--duration-fast)]',

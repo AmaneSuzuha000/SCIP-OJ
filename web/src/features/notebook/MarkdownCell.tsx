@@ -1,4 +1,4 @@
-import { Suspense, lazy, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useMemo, type ReactNode } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
 
 // KaTeX is ~280 kB and ships fonts, so it is fetched only by pages whose
@@ -398,29 +398,32 @@ function renderProse(source: string, keyPrefix: string): ReactNode[] {
   return blocks;
 }
 
-export function MarkdownCell({ source }: { source: string }) {
-  const parts = source.split(DISPLAY_MATH);
-  const blocks: ReactNode[] = [];
+export const MarkdownCell = memo(function MarkdownCell({ source }: { source: string }) {
+  const blocks = useMemo(() => {
+    const parts = source.split(DISPLAY_MATH);
+    const blocks: ReactNode[] = [];
 
-  parts.forEach((part, index) => {
-    // split() with a capture group keeps the delimiters, so odd entries are
-    // the display-math runs themselves.
-    if (index % 2 === 1) {
-      const tex = unwrap(part);
-      blocks.push(
-        <div
-          key={index}
-          className="my-1 overflow-x-auto rounded-[var(--radius-md)] border border-subtle/70 bg-raised/60 px-4 py-2"
-        >
-          <Suspense fallback={<pre className="font-mono text-xs text-tertiary">{tex}</pre>}>
-            <MathSpan tex={tex} display />
-          </Suspense>
-        </div>,
-      );
-      return;
-    }
-    blocks.push(...renderProse(part, 'b' + index));
-  });
+    parts.forEach((part, index) => {
+      // split() with a capture group keeps the delimiters, so odd entries are
+      // the display-math runs themselves.
+      if (index % 2 === 1) {
+        const tex = unwrap(part);
+        blocks.push(
+          <div
+            key={index}
+            className="my-1 overflow-x-auto rounded-[var(--radius-md)] border border-subtle/70 bg-raised/60 px-4 py-2"
+          >
+            <Suspense fallback={<pre className="font-mono text-xs text-tertiary">{tex}</pre>}>
+              <MathSpan tex={tex} display />
+            </Suspense>
+          </div>,
+        );
+        return;
+      }
+      blocks.push(...renderProse(part, 'b' + index));
+    });
+    return blocks;
+  }, [source]);
 
   return <div className="flex flex-col gap-2.5">{blocks}</div>;
-}
+});

@@ -12,6 +12,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -90,27 +91,48 @@ def callback():
     raise RuntimeError("Callback unavailable after retries")
 
 
+def _dispatch_one(job):
+    failure = None
+    try:
+        request_json(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/grade-submission.yml/dispatches",
+                     {"ref": "main", "inputs": {"submission_id": job["submission_id"],
+                      "grading_id": job["grading_id"], "problem_id": job["problem_id"]}},
+                     {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    except (urllib.error.HTTPError, OSError, TimeoutError, ValueError) as exc:
+        code = getattr(exc, "code", None)
+        failure = (
+            f"GitHub dispatch HTTP {code}; retry is safe"
+            if isinstance(code, int)
+            else f"{type(exc).__name__}: dispatch unconfirmed"
+        )
+    rpc("finish_grading_dispatch", {"p_grading_id": job["grading_id"],
+                                   "p_lease_token": job["lease_token"], "p_error": failure})
+
+
 def drain():
     recovery = rpc("recover_grading_jobs", {})
     print("Recovery:", json.dumps(recovery))
     # One bounded batch per scheduled pass: concurrency is controlled by leases.
-    for job in rpc("lease_grading_dispatches", {"p_limit": 25}) or []:
-        failure = None
-        try:
-            request_json(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/grade-submission.yml/dispatches",
-                         {"ref": "main", "inputs": {"submission_id": job["submission_id"],
-                          "grading_id": job["grading_id"], "problem_id": job["problem_id"]}},
-                         {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                          "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
-        except (urllib.error.HTTPError, OSError, TimeoutError, ValueError) as exc:
-            code = getattr(exc, "code", None)
-            failure = (
-                f"GitHub dispatch HTTP {code}; retry is safe"
-                if isinstance(code, int)
-                else f"{type(exc).__name__}: dispatch unconfirmed"
-            )
-        rpc("finish_grading_dispatch", {"p_grading_id": job["grading_id"],
-                                       "p_lease_token": job["lease_token"], "p_error": failure})
+    jobs = rpc("lease_grading_dispatches", {"p_limit": 9}) or []
+    failures = []
+    if len(jobs) <= 2:
+        for job in jobs:
+            try:
+                _dispatch_one(job)
+            except Exception as exc:
+                failures.append(exc)
+    else:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(_dispatch_one, job) for job in jobs]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:
+                    failures.append(exc)
+    if failures:
+        raise ExceptionGroup("Grading dispatch batch failed", failures)
+
 
 
 if __name__ == "__main__":

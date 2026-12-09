@@ -1,4 +1,4 @@
-import { createServiceClient, getPlatformSecret } from "./secrets.ts";
+import { createServiceClient, getPlatformSecrets } from "./secrets.ts";
 import { dispatchGitHubWorkflow, resolveGraderRevision } from "./github.ts";
 import { errorResponse } from "./cors.ts";
 
@@ -7,13 +7,11 @@ export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 export async function gradingRevision(supabase: Client): Promise<string> {
   // Production never manufactures grades, including teacher and batch paths.
-  if (await getPlatformSecret(supabase, "GRADE_RUNNER") === "mock") {
+  const [runner, token, repo] = await getPlatformSecrets(supabase, ["GRADE_RUNNER", "GITHUB_TOKEN", "GITHUB_REPO"]);
+  if (runner === "mock") {
     throw new Error("正式评测禁止 Mock 评分，请联系管理员修复配置");
   }
-  return resolveGraderRevision(
-    await getPlatformSecret(supabase, "GITHUB_TOKEN") || "",
-    await getPlatformSecret(supabase, "GITHUB_REPO") || "",
-  );
+  return resolveGraderRevision(token || "", repo || "");
 }
 
 /** Best-effort immediate delivery. The committed outbox owns all retries. */
@@ -26,9 +24,9 @@ export async function dispatchQueued(supabase: Client, url: string, gradingId: s
     for (const job of jobs || []) {
       let failure: string | null = null;
       try {
+        const [token, repo] = await getPlatformSecrets(supabase, ["GITHUB_TOKEN", "GITHUB_REPO"]);
         await dispatchGitHubWorkflow(job.submission_id, job.problem_id, `${url}/functions/v1/grade-callback`,
-          await getPlatformSecret(supabase, "GITHUB_TOKEN") || "",
-          await getPlatformSecret(supabase, "GITHUB_REPO") || "", job.grading_id);
+          token || "", repo || "", job.grading_id);
       } catch {
         // Response loss is ambiguous: never close a potentially running job.
         failure = "派发响应未确认，将自动重试";
@@ -41,6 +39,16 @@ export async function dispatchQueued(supabase: Client, url: string, gradingId: s
   } catch {
     console.warn("[Grading] immediate delivery deferred to persistent recovery");
   }
+}
+
+export async function scheduleDispatch(supabase: Client, url: string, gradingId: string): Promise<void> {
+  const runtime = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+  const dispatch = dispatchQueued(supabase, url, gradingId);
+  if (typeof runtime?.waitUntil === "function") {
+    runtime.waitUntil(dispatch);
+    return;
+  }
+  await dispatch;
 }
 
 export function gradingError(error: { message?: string }): Response {

@@ -8,7 +8,7 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { createServiceClient } from "../_shared/secrets.ts";
 import { getAuthenticatedUser } from "../_shared/auth.ts";
-import { dispatchQueued, gradingRevision, gradingError, UUID_RE } from "../_shared/grading.ts";
+import { scheduleDispatch, gradingRevision, gradingError, UUID_RE } from "../_shared/grading.ts";
 
 interface SubmitBody {
   assignment_id: string;
@@ -110,7 +110,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       p_metadata: submissionMeta, p_reason: null,
     });
     if (error) return gradingError(error);
-    await dispatchQueued(supabase, supabaseUrl, accepted.grading_id);
+    await scheduleDispatch(supabase, supabaseUrl, accepted.grading_id);
     return jsonResponse({ ...accepted,
       ...(accepted.late ? { warning: "已超过截止时间，本次提交已标记为迟交" } : {}),
     });

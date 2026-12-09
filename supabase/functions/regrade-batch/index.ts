@@ -101,26 +101,27 @@ Deno.serve(async (req: Request): Promise<Response> => {
     // Each item is a complete transaction with its own audit and outbox.
     // Immediate dispatch is used for small batches (<= 5); larger batches drain
     // via scheduled recovery to stay well within Edge Function timeouts.
-    const results: Array<{ id: string; success: boolean; grading_id?: string; error?: string }> = [];
-    const dispatchIds: string[] = [];
+    type BatchResult = { id: string; success: boolean; grading_id?: string; error?: string };
+    const results: BatchResult[] = [];
     for (const id of targetSubmissionIds) {
-      const { data, error } = await supabase.rpc("enqueue_grading", {
-        p_user_id: user.id, p_assignment_id: null, p_submission_id: id,
-        p_code_text: null, p_request_key: await batchRequestKey(requestKey,id),
-        p_grader_ref: revision, p_metadata: {}, p_reason: reason,
-      });
-      if (error) {
-        results.push({ id, success: false, error: batchItemError(error.message) });
-      } else {
-        results.push({ id, success: true, grading_id: data.grading_id });
-        if (targetSubmissionIds.length <= 5 && data?.grading_id) {
-          dispatchIds.push(data.grading_id);
-        }
+      try {
+        const { data, error } = await supabase.rpc("enqueue_grading", {
+          p_user_id: user.id, p_assignment_id: null, p_submission_id: id,
+          p_code_text: null, p_request_key: await batchRequestKey(requestKey, id),
+          p_grader_ref: revision, p_metadata: {}, p_reason: reason,
+        });
+        results.push(error
+          ? { id, success: false, error: batchItemError(error.message) }
+          : { id, success: true, grading_id: data.grading_id });
+      } catch (error) {
+        results.push({ id, success: false, error: batchItemError(error instanceof Error ? error.message : undefined) });
       }
     }
 
-    if (dispatchIds.length > 0) {
-      await Promise.allSettled(dispatchIds.map((gid) => dispatchQueued(supabase, supabaseUrl, gid)));
+    if (targetSubmissionIds.length <= 5) {
+      await Promise.allSettled(results.flatMap(({ grading_id }) =>
+        grading_id ? [dispatchQueued(supabase, supabaseUrl, grading_id)] : []
+      ));
     }
 
     return jsonResponse({

@@ -1,6 +1,10 @@
+import { memo } from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import './math.css';
+
+const MAX_CACHE_ENTRIES = 500;
+const renderCache = new Map<string, string>();
 
 /**
  * One formula, rendered by KaTeX.
@@ -9,16 +13,26 @@ import './math.css';
  * fonts are only fetched by pages that actually contain math. Most of the
  * course material has none.
  *
- * KaTeX escapes the TeX it is given, and strict mode rejects the constructs
- * that could inject markup, so the HTML produced here is safe to set directly.
+ * The strict: 'ignore' setting suppresses strictness warnings for course TeX.
+ * With trust: false, KaTeX blocks commands that require trusted input.
  */
-export function MathSpan({ tex, display }: { tex: string; display: boolean }) {
-  const html = katex.renderToString(tex, {
-    displayMode: display,
-    throwOnError: false,
-    strict: 'ignore',
-    output: 'html',
-  });
+export const MathSpan = memo(function MathSpan({ tex, display }: { tex: string; display: boolean }) {
+  const key = `${display ? 'D' : 'I'}:${tex}`;
+  let html = renderCache.get(key);
+  if (html === undefined) {
+    html = katex.renderToString(tex, {
+      displayMode: display,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+      output: 'html',
+    });
+    if (renderCache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = renderCache.keys().next();
+      if (!oldest.done) renderCache.delete(oldest.value);
+    }
+    renderCache.set(key, html);
+  }
 
   if (display) {
     // leading-none matters: the block inherits the prose line-height, and a
@@ -32,6 +46,6 @@ export function MathSpan({ tex, display }: { tex: string; display: boolean }) {
     );
   }
   return <span className="align-baseline" dangerouslySetInnerHTML={{ __html: html }} />;
-}
+});
 
 export default MathSpan;

@@ -9,7 +9,7 @@
 import { handleCors, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { createServiceClient } from "../_shared/secrets.ts";
 import { getAuthenticatedUser, isTeacherOrAdmin } from "../_shared/auth.ts";
-import { dispatchQueued, gradingRevision, gradingError, UUID_RE } from "../_shared/grading.ts";
+import { scheduleDispatch, gradingRevision, gradingError, UUID_RE } from "../_shared/grading.ts";
 
 interface RegradeBody {
   submission_id: string;
@@ -89,7 +89,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       p_metadata: {}, p_reason: String(reason).slice(0,500),
     });
     if (error) return gradingError(error);
-    await dispatchQueued(supabase, supabaseUrl, accepted.grading_id);
+    await scheduleDispatch(supabase, supabaseUrl, accepted.grading_id);
     return jsonResponse({ ...accepted, message: "复判已保存，系统将自动调度评测" });
   } catch (err: any) {
     console.error("[Regrade] request failed");
